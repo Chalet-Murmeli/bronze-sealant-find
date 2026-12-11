@@ -1,0 +1,9 @@
+services:
+  app:
+    build: .
+    container_name: bronze-sealant-find
+    ports:
+      - "18493:18493"
+    environment:
+      BRONZE_DB_PATH: "/tmp/bronze_sealant_find.sqlite3"
+    restart: unless-stopped
