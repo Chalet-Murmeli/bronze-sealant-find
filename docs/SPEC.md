@@ -39,6 +39,18 @@
 | `ranker_checkpoints` | `checkpoint_version` (PK) | `policy_revision`, `weights_json`, `bias`, `step_count`, `commit_token`, `is_retracted`, `updated_ts` |
 | `assay_commit_log` | `commit_token` (PK) | `storeroom_id`, `policy_revision`, `base_version`, `resulting_version`, `candidate_count`, `effective_weight`, `payload_json`, `status` (`ACTIVE`/`RETRACTED`/`ROLLED_BACK`), `window_cutoff`, `committed_ts` |
 | `quarantined_relics` | `quarantine_id` (AUTOINCREMENT) | `commit_token`, `relic_query_id`, `formula_code`, `storeroom_id`, `chloride_ppm`, `rh_exposure_pct`, `severity_score`, `reason`, `recorded_ts` |
+| `dispatch_orders` | `order_token` (PK) | `policy_revision`, `request_json`, `fingerprint`, `source` (`rank`/`assay_batch`), `status` (`OPEN`/`WITHDRAWN`), `created_ts`, `updated_ts` |
+| `assay_lab_records` | `record_id` (AUTOINCREMENT), `UNIQUE(order_token, record_key, assay_ts)` | `order_token`, `batch_id`, `relic_query_id`, `formula_code`, `storeroom_id`, `assay_ts`, `record_key` (`relic\|formula\|room`), `payload_json`, `safety_override`, `ingest_seq`, `created_ts` |
+| `dispatch_publications` | `publication_id` (AUTOINCREMENT), `UNIQUE(order_token, revision)` | `order_token`, `revision`, `attempt_no`, `policy_revision`, `commit_token`, `checkpoint_version`, `status` (`PUBLISHED`/`WITHDRAWN`/`SUPERSEDED`), `board_json`, `fingerprint`, `change_json`, `created_ts` |
+| `dispatch_audit_events` | `event_id` (AUTOINCREMENT) | `order_token`, `revision`, `event_type` (`BOARD_PUBLISHED`/`BOARD_REPUBLISHED`/`ORDER_RETRY_AFTER_WITHDRAWAL`/`SAFETY_CONCLUSION_CHANGED`/`LATE_ASSAY_REBUILT`/`ASSAY_BATCH_MERGED`/`PUBLICATION_WITHDRAWN`), `policy_revision`, `detail_json`, `created_ts` |
+
+分发榜单的安全级枚举固定为 `SAFE < CAUTION < HIGH_RISK < UNVERIFIED`：
+`ChlorideSafetyGate` 的 `PASS`/`DOWNWEIGHTED`/`QUARANTINED` 分别映射前三级；
+候选 payload 可携带 `safety_verdict`（兼容 `safety_level`/`risk_level`/
+`safety_class`/`formula_safety`/`is_safe_formula`/`safe` 等键）与
+`safety_tags`/`risk_tags`/`hazard_flags` 注解，仲裁时取更保守层级，
+显式 `SAFE` 不能覆盖 `QUARANTINED`。组内排序键固定为
+`(safety_rank, -quantized_score, formula_code, storeroom_id)`。
 
 ## 4. HTTP API 契约
 
@@ -85,24 +97,101 @@
   ]
 }
 ```
-响应体返回 `checkpoint_version`、`idempotent_replay`、`ranked_formulas`、`weights`、`audit` 及 `quarantined_count`。发生乐观锁冲突时返回 `409 Conflict`；策略版本不匹配或参数非法返回 `400 Bad Request`。
+响应体返回 `checkpoint_version`、`idempotent_replay`、`ranked_formulas`、`weights`、`audit`、`quarantined_count`、`commit_status`、`replay_after_withdrawal` 及 `safety_dispatch`（逐器物安全优先榜单，结构见下）。发生乐观锁冲突时返回 `409 Conflict`；策略版本不匹配或参数非法返回 `400 Bad Request`。
+
+`POST /api/bronze/rank` 与 `POST /api/bronze/dispatch` 均接受可选字段
+`pending_assays`（`{relic_query_id: 未到化验数}`）、`expected_relic_query_ids`
+（本次应覆盖的器物清单）与 `per_relic_top_k`（`0` 表示每器物返回全部配方）。
+`safety_dispatch` 响应的核心结构：
+
+```json
+{
+  "order_token": "tok-north-001",
+  "revision": 1,
+  "policy_revision": "pol-v1",
+  "checkpoint_version": 1,
+  "retry_after_withdrawal": false,
+  "relic_count": 3,
+  "deliverable_count": 2,
+  "final_releases": ["<FormulaRecommendation>"],
+  "early_releases": ["<FormulaRecommendation>"],
+  "withheld_relics": ["REL-X"],
+  "relics": [
+    {
+      "relic_query_id": "REL-ZHOU-01",
+      "release_state": "READY",
+      "delivery_class": "FINAL",
+      "deliverable": true,
+      "primary_recommendation": {"formula_code": "BTA30-B72-01", "safety_tier": "SAFE", "safe": true, "...": "..."},
+      "primary_is_safe": true,
+      "recommendations": ["<FormulaRecommendation>"],
+      "safe_formula_codes": ["BTA30-B72-01"],
+      "pending_assay_count": 0,
+      "reasons": ["all_assay_records_present", "safety_first_primary_verified"]
+    }
+  ],
+  "change": null,
+  "fingerprint": "board-signature-16hex",
+  "invariants": {
+    "all_primary_safe_when_safe_exists": true,
+    "safety_order_respected": true,
+    "all_deliverable_primaries_safe": true,
+    "no_blank_formula_in_board": true,
+    "every_requested_relic_covered": true
+  }
+}
+```
+
+### `GET /api/bronze/dispatch`
+查询参数 `order_token` 存在时返回该订单最新 `DispatchBoard`（不存在返回 `404`）；
+否则返回 `{"boards": [...]}` 各订单最新修订。兼容路径
+`/api/bronze/recommendations`。
+
+### `POST /api/bronze/lab-record`（晚到化验同步更新）
+请求体：`{"order_token": "...", "record": <AssayCandidate>, "records": [<AssayCandidate>], "note": "...", "pending_assays": {...}, "expected_relic_query_ids": [...]}`
+（也兼容把候选字段平铺在顶层，以及路径别名 `/api/bronze/assay-record`、
+`/api/bronze/late-assay`、`/api/bronze/assay-update`）。订单不存在返回 `404`；
+成功返回 `{"order_token", "revision", "board": <DispatchBoard>, "change": <BoardChange>, "audit": <dispatch 快照>}`。
+该调用在持久化层追加 `assay_lab_records`、新 `dispatch_publications` 修订与
+`dispatch_audit_events`，并向 `FormulaAuditService` 追加一条
+`DISPATCH_SAFETY_UPDATED`/`DISPATCH_REBUILT`/`DISPATCH_PUBLISHED` 对账摘要，
+推荐与对账共用同一 `revision` 与榜单指纹。
+
+### `POST /api/bronze/assay-batch`（化验分批累积）
+请求体：`{"order_token": "...", "batch_id": "...", "candidates": [...], "rebuild": true, ...}`。
+按批次写入化验记录；`rebuild=true` 时以
+`(relic_query_id, formula_code, storeroom_id)` 身份按 `(assay_ts, ingest_seq, record_id)`
+最晚到达者合并后重建榜单并返回 `board`；`rebuild=false` 仅返回入库计数。
+别名：`/api/bronze/lab-batch`、`/api/bronze/assay-batches`。
+
+### `POST /api/bronze/dispatch-parity`
+请求体：`{"candidates": [...], "batch_count": 12}` 或
+`{"candidates": [...], "batch_sizes": [20, 20, 20]}`，可选
+`max_parity_elapsed_ms`/`max_parity_peak_kib`。返回
+`DispatchParityReport`（`parity_exact`、双签名、`max_quantized_score_diff`、
+`elapsed_ms`、`peak_kib`、`memory_bounded`、`latency_bounded`、`passed`）。
 
 ### `GET /api/bronze/policies`
 返回所有保护策略版本列表与当前激活的 `active_policy_revision`。
 
 ### `POST /api/bronze/rollback`
 支持两种模式：
-- `{"action": "policy", "target_policy_revision": "pol-v1", "target_checkpoint_version": 0}`：回滚策略并恢复检查点，清理脏状态。
-- `{"action": "retract", "commit_token": "tok-late-002"}`：撤回晚到库房提交批次并按存活提交重算权重。
+- `{"action": "policy", "target_policy_revision": "pol-v1", "target_checkpoint_version": 0}`：回滚策略并恢复检查点，清理脏状态；同时把 `policy_revision != 目标` 或 `checkpoint_version > 恢复点` 的 `dispatch_publications` 标记 `WITHDRAWN`，响应含 `withdrawn_publications`。
+- `{"action": "retract", "commit_token": "tok-late-002"}`：撤回晚到库房提交批次并按存活提交重算权重；同时将该订单的分发榜单标记 `WITHDRAWN`。
+
+回滚/撤回后用同一 `commit_token` 重试 `POST /api/bronze/rank` 或 `/api/bronze/dispatch` 时，幂等账本保留历史 `ROLLED_BACK`/`RETRACTED` 日志，但引擎会基于恢复后的活动策略与基线检查点重新求值并追加一个新的存活检查点（响应 `idempotent_replay=true`、`replay_after_withdrawal=true`、`commit_status` 为原状态），分发服务为该订单生成 `revision+1` 的新 `PUBLISHED` 榜单（`retry_after_withdrawal=true`），绝不返回旧的撤下推荐。健康（`ACTIVE`）token 的普通幂等重试仍返回同一修订榜单。
 
 ### `GET /api/bronze/audit`
-返回最新对账摘要、历史提交状态统计、权重范数演化及已隔离青铜器记录列表。
+返回最新对账摘要、历史提交状态统计、权重范数演化及已隔离青铜器记录列表；附加 `dispatch` 块，包含 `dispatch_revision_count`、`publication_status_counts`、各订单最新榜单元数据与最近 `dispatch_audit_events`（含安全级翻转明细）。
 
 ## 5. CLI 命令契约
 
 ```bash
 PYTHONPATH=src python3 -m bronze_sealant_find.cli demo
+PYTHONPATH=src python3 -m bronze_sealant_find.cli run        # demo 别名
+PYTHONPATH=src python3 -m bronze_sealant_find.cli dispatch  # 七项安全分发验收，全部通过退出码 0
 PYTHONPATH=src python3 -m bronze_sealant_find.cli bench --items 600 --batches 30
 PYTHONPATH=src python3 -m bronze_sealant_find.cli fault-replay
+PYTHONPATH=src python3 -m bronze_sealant_find.cli fuzz       # fault-replay 别名
 PYTHONPATH=src python3 -m bronze_sealant_find.cli serve --host 127.0.0.1 --port 18493
 ```

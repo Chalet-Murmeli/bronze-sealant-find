@@ -129,6 +129,107 @@ class FormulaAuditService:
                 del self._history[: len(self._history) - self._max_history]
         return summary
 
+    def record_dispatch_revision(
+        self,
+        board: Any,
+        change: Any,
+        previous_board: Any | None = None,
+        *,
+        prior_weights: Sequence[float] | None = None,
+        new_weights: Sequence[float] | None = None,
+        prior_bias: float = 0.0,
+        new_bias: float = 0.0,
+    ) -> BatchReconciliationSummary:
+        """Record a safety-dispatch board revision (late assay / retry) in the audit history.
+
+        This keeps recommendation revisions and reconciliation entries synchronised:
+        every persisted dispatch revision appends exactly one reconciliation summary that
+        carries the same order token and board fingerprint.
+        """
+        pre_seq = self._board_to_ranked(previous_board) if previous_board is not None else ()
+        post_seq = self._board_to_ranked(board)
+        telemetry = self.compute_drift_telemetry(
+            pre_seq,
+            post_seq,
+            prior_weights if prior_weights is not None else (0.0,) * 6,
+            new_weights if new_weights is not None else (0.0,) * 6,
+            prior_bias,
+            new_bias,
+        )
+
+        hold_reasons: list[str] = []
+        for relic_change in getattr(change, "relic_changes", ()) or ():
+            for flip in getattr(relic_change, "safety_tier_flips", ()) or ():
+                hold_reasons.append(
+                    f"safety_tier_flip:{flip.get('relic_query_id', relic_change.relic_query_id)}:"
+                    f"{flip.get('formula_code')}:{flip.get('from_tier')}->{flip.get('to_tier')}"
+                )
+            if getattr(relic_change, "previous_primary_tier", None) != getattr(
+                relic_change, "new_primary_tier", None
+            ) and relic_change.previous_primary_code is not None:
+                hold_reasons.append(
+                    f"primary_safety_change:{relic_change.relic_query_id}:"
+                    f"{relic_change.previous_primary_code}({relic_change.previous_primary_tier})->"
+                    f"{relic_change.new_primary_code}({relic_change.new_primary_tier})"
+                )
+
+        if hold_reasons:
+            verdict = "DISPATCH_SAFETY_UPDATED"
+        elif change is not None and getattr(change, "from_revision", None) is not None:
+            verdict = "DISPATCH_REBUILT"
+        else:
+            verdict = "DISPATCH_PUBLISHED"
+
+        total_recs = sum(len(relic.recommendations) for relic in board.relics)
+        quarantined = sum(
+            1
+            for relic in board.relics
+            for rec in relic.recommendations
+            if rec.gate_status == "QUARANTINED"
+        )
+        prior_version = (
+            previous_board.checkpoint_version if previous_board is not None else board.checkpoint_version
+        )
+        summary = BatchReconciliationSummary(
+            commit_token=board.order_token,
+            policy_revision=board.policy_revision,
+            prior_version=prior_version,
+            checkpoint_version=board.checkpoint_version,
+            verdict=verdict,
+            hold_reasons=tuple(hold_reasons),
+            active_count=total_recs,
+            quarantined_count=quarantined,
+            quarantine_ratio=(quarantined / total_recs) if total_recs else 0.0,
+            telemetry=telemetry,
+            canonical_fingerprint=board.fingerprint,
+        )
+        self._history.append(summary)
+        if len(self._history) > self._max_history:
+            del self._history[: len(self._history) - self._max_history]
+        return summary
+
+    @staticmethod
+    def _board_to_ranked(board: Any) -> tuple[RankedFormula, ...]:
+        """Flatten a DispatchBoard into RankedFormula records for drift telemetry."""
+        ranked: list[RankedFormula] = []
+        idx = 0
+        for relic in board.relics:
+            for rec in relic.recommendations:
+                idx += 1
+                ranked.append(
+                    RankedFormula(
+                        rank=idx,
+                        relic_query_id=rec.relic_query_id,
+                        formula_code=rec.formula_code,
+                        storeroom_id=rec.storeroom_id,
+                        score=float(rec.score),
+                        quantized_score=int(rec.quantized_score),
+                        gate_status=rec.gate_status,
+                        gate_factor=float(rec.gate_factor),
+                    )
+                )
+        return tuple(ranked)
+
     def build_ledger_snapshot(self, recent_limit: int = 10) -> LedgerAuditSnapshot:
         active_pol = self._store.get_active_policy()
         latest_ckpt = self._store.get_latest_checkpoint()

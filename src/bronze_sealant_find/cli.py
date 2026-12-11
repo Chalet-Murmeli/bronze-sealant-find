@@ -13,6 +13,8 @@ from .formula_audit import FormulaAuditService
 from .http_api import create_http_server
 from .museum_store import MuseumLedgerStore
 from .relic_fuzz import RelicParityFuzzer, generate_synthetic_assays
+from .safe_dispatch.scenarios import run_requirements_checks
+from .safe_dispatch.service import SafetyDispatchService
 
 
 def run_demo_command() -> dict[str, object]:
@@ -21,6 +23,7 @@ def run_demo_command() -> dict[str, object]:
     try:
         engine = SealantRankerEngine(store=store)
         audit = FormulaAuditService(store=store)
+        dispatch = SafetyDispatchService(store=store, engine=engine, audit=audit)
         fuzzer = RelicParityFuzzer()
 
         assays = generate_synthetic_assays(item_count=28, seed=1114, blank_slots=4, spike_count=2)
@@ -34,6 +37,7 @@ def run_demo_command() -> dict[str, object]:
             top_k=5,
         )
         reconciliation = audit.reconcile_commit(commit_res)
+        board = dispatch.publish_from_rank_result(commit_res, assays)
         return {
             "command": "demo",
             "five_mode_parity": {
@@ -43,6 +47,7 @@ def run_demo_command() -> dict[str, object]:
             },
             "commit": commit_res.to_api_dict(),
             "audit": reconciliation.to_dict(),
+            "safety_dispatch": board.to_dict(),
         }
     finally:
         store.close()
@@ -72,6 +77,11 @@ def run_fault_replay_command() -> dict[str, object]:
     }
 
 
+def run_dispatch_command() -> dict[str, object]:
+    """Run the seven-requirement safety dispatch acceptance scenario (deterministic)."""
+    return run_requirements_checks()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bronze_sealant_find",
@@ -80,12 +90,18 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
     sub.add_parser("demo", help="Run end-to-end bronze sealant formulation ranking demo")
+    sub.add_parser("run", help="Alias of demo: run the end-to-end ranking pipeline")
 
     bench_p = sub.add_parser("bench", help="Run 5-mode parity and linear memory benchmark")
     bench_p.add_argument("--items", type=int, default=600, help="Total candidate items to stream")
     bench_p.add_argument("--batches", type=int, default=30, help="Number of micro-batch commits")
 
     sub.add_parser("fault-replay", help="Replay lock conflict, rollback isolation, and retraction")
+    sub.add_parser("fuzz", help="Alias of fault-replay: concurrency/rollback/retraction replay")
+    sub.add_parser(
+        "dispatch",
+        help="Run seven-requirement safety-first dispatch, late-update, rollback-retry, and parity checks",
+    )
 
     serve_p = sub.add_parser("serve", help="Start pure-stdlib HTTP diagnostic and ranking server")
     serve_p.add_argument("--host", type=str, default="127.0.0.1", help="Bind host address")
@@ -103,7 +119,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.subcommand == "demo":
+    if args.subcommand in ("demo", "run"):
         payload = run_demo_command()
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
@@ -113,10 +129,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if payload["parity_exact"] and payload["memory_bench"]["memory_bounded"] else 1
 
-    if args.subcommand == "fault-replay":
+    if args.subcommand in ("fault-replay", "fuzz"):
         payload = run_fault_replay_command()
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if payload["replay"]["passed"] else 1
+
+    if args.subcommand == "dispatch":
+        payload = run_dispatch_command()
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if payload["all_passed"] else 1
 
     if args.subcommand == "serve":
         server, app = create_http_server(host=args.host, port=args.port, db_path=args.db)

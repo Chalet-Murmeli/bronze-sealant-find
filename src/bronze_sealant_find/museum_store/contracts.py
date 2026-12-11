@@ -105,3 +105,58 @@ class CommitLogEntry:
     window_cutoff: int | None
     payload_json: str
     committed_ts: int
+
+
+@dataclass(frozen=True)
+class DispatchOrderRecord:
+    order_token: str
+    policy_revision: str
+    request_json: str
+    fingerprint: str
+    source: str
+    status: str
+    created_ts: int
+    updated_ts: int
+
+
+@dataclass(frozen=True)
+class LabRecordRow:
+    record_id: int
+    order_token: str
+    batch_id: str
+    relic_query_id: str
+    formula_code: str
+    storeroom_id: str
+    assay_ts: int
+    record_key: str
+    payload_json: str
+    safety_override: str
+    ingest_seq: int
+    created_ts: int
+
+
+@dataclass(frozen=True)
+class DispatchPublicationRecord:
+    publication_id: int
+    order_token: str
+    revision: int
+    attempt_no: int
+    policy_revision: str
+    commit_token: str
+    checkpoint_version: int
+    status: str
+    board_json: str
+    fingerprint: str
+    change_json: str
+    created_ts: int
+
+
+@dataclass(frozen=True)
+class DispatchAuditEventRecord:
+    event_id: int
+    order_token: str
+    revision: int
+    event_type: str
+    policy_revision: str
+    detail_json: str
+    created_ts: int

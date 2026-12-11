@@ -60,6 +60,8 @@ class RankCommitResult:
     update_step: GradientUpdateStep
     pre_ranked: tuple[RankedFormula, ...]
     post_ranked: tuple[RankedFormula, ...]
+    commit_status: str = "ACTIVE"
+    replay_after_withdrawal: bool = False
 
     def to_api_dict(self) -> dict[str, Any]:
         return {
@@ -68,6 +70,8 @@ class RankCommitResult:
             "policy_revision": self.policy_revision,
             "prior_version": self.prior_checkpoint.checkpoint_version,
             "checkpoint_version": self.new_checkpoint.checkpoint_version,
+            "commit_status": self.commit_status,
+            "replay_after_withdrawal": self.replay_after_withdrawal,
             "weights": list(self.new_checkpoint.weights),
             "bias": self.new_checkpoint.bias,
             "step_count": self.new_checkpoint.step_count,

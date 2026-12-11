@@ -36,8 +36,9 @@ relic_batch     │                  │                 │
 4. `chloride_gate`：结合保护策略中的氯离子/湿度阈值与中位数绝对偏差（MAD）检测活跃青铜粉状锈（氯铜矿/副氯铜矿）高危样本，生成 `[0.0, 1.0]` 降权系数，并将超危样本写入 `quarantined_relics` 隔离表。
 5. `patina_sum`：将多库房归一化样本与残差梯度按 `(relic_query_id, formula_code, storeroom_id, assay_ts)` 规范键排序后，映射至 `10^12` 定点整数累加器归约并还原为标准浮点，从数学上消除切批大小、顺序与库房分片带来的舍入分叉，同时保证空槽贡献恒为 `0`。
 6. `coat_ranker`：基于加权保护分值残差累积梯度，先在全局精确归约后再执行 L2 范数裁剪与步长衰减更新，将新权重以乐观锁持久化至 `museum_store`，并按 `(-score, formula_code, storeroom_id)` 确定性决胜输出 Top-K 推荐配方。
-7. `formula_audit`：比较提交前后的 Top-K 顺位重合度、最大分值漂移量、权重增量范数与隔离占比，若超出策略允许阈值则签发 `HOLD` 挂起裁决并写入审计对账记录。
+7. `formula_audit`：比较提交前后的 Top-K 顺位重合度、最大分值漂移量、权重增量范数与隔离占比，若超出策略允许阈值则签发 `HOLD` 挂起裁决并写入审计对账记录；`record_dispatch_revision` 还会把安全分发榜单的每次修订（含晚到化验安全翻转、回滚后重试）同步追加为对账摘要。
 8. `relic_fuzz`：内置五模式数值等价验证器、并发策略切换与回滚脏态隔离重放器，以及基于 `tracemalloc` 的线性有界内存吞吐基准。
+9. `safe_dispatch`（兼容包名 `safety_dispatch`）：在既有精排通道之上提供按 `relic_query_id` 分组的安全级优先榜单（`SAFE/CAUTION/HIGH_RISK/UNVERIFIED` 为主排序键，定点量化分仅作同级决胜），保证“有安全配方的器物首选必为安全配方、高危液不越位、多器物同批不挤榜”；维护 `dispatch_orders/assay_lab_records/dispatch_publications/dispatch_audit_events` 四张表，支持晚到化验按配方身份合并并在同一修订重建推荐与对账、策略回滚/撤回后同单重试生成新修订且不回放撤下榜单、分批归约与整批出榜的榜单签名等价及时延/内存上限校验，并按证据完备度输出 `READY/PROVISIONAL/PENDING_LAB/BLOCKED_*` 的先行放行决策。
 
 ## 3. 核心一致性与故障隔离机制
 

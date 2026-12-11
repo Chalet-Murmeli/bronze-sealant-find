@@ -25,6 +25,14 @@ from .contracts import GradientUpdateStep, RankCommitResult, RankedFormula
 
 _DIM_COUNT = len(FEATURE_NAMES)
 
+# Commit log statuses whose cached checkpoint/board was withdrawn by rollback/retraction.
+WITHDRAWN_COMMIT_STATUSES: frozenset[str] = frozenset({"ROLLED_BACK", "RETRACTED"})
+
+# Safety-first ordering for the legacy global Top-K: a PASS formula always precedes a
+# DOWNWEIGHTED (caution) formula regardless of raw score. QUARANTINED rows are excluded
+# from the legacy Top-K entirely (they remain visible in the per-relic dispatch board).
+_GATE_SAFETY_RANK: dict[str, int] = {"PASS": 0, "DOWNWEIGHTED": 1}
+
 
 class SealantRankerEngine:
     """Executes deterministic micro-batch gradient accumulation and top-K bronze sealant ranking."""
@@ -101,7 +109,7 @@ class SealantRankerEngine:
     ) -> tuple[RankedFormula, ...]:
         if top_k < 1:
             return ()
-        scored: list[tuple[int, str, str, str, float, GatedCandidate]] = []
+        scored: list[tuple[int, int, str, str, str, float, GatedCandidate]] = []
         with localcontext() as ctx:
             ctx.prec = 34
             w_dec = [Decimal(str(w)) for w in weights]
@@ -114,11 +122,12 @@ class SealantRankerEngine:
                 adj = float(pred * Decimal(str(item.gate_factor)))
                 if math.isfinite(adj):
                     q_score = self._reducer.quantize_score(adj)
-                    scored.append((-q_score, cand.formula_code, cand.storeroom_id, cand.relic_query_id, adj, item))
+                    safety_rank = _GATE_SAFETY_RANK.get(item.gate_status, 2)
+                    scored.append((safety_rank, -q_score, cand.formula_code, cand.storeroom_id, cand.relic_query_id, adj, item))
 
-        scored.sort(key=lambda r: (r[0], r[1], r[2], r[3]))
+        scored.sort(key=lambda r: (r[0], r[1], r[2], r[3], r[4]))
         return tuple(
-            RankedFormula(idx, r[3], r[1], r[2], r[4], -r[0], r[5].gate_status, r[5].gate_factor)
+            RankedFormula(idx, r[4], r[2], r[3], r[5], -r[1], r[6].gate_status, r[6].gate_factor)
             for idx, r in enumerate(scored[:top_k], start=1)
         )
 
@@ -189,9 +198,38 @@ class SealantRankerEngine:
             window_cutoff, json.dumps([c.to_dict() for c in candidates], sort_keys=True), int(time.time()),
         )
         receipt = self._store.commit_ranker_update(envelope, quarantines=gate_report.quarantine_records)
+        commit_status = receipt.status
+        replay_after_withdrawal = (
+            receipt.idempotent_replay and receipt.status in WITHDRAWN_COMMIT_STATUSES
+        )
+        effective_checkpoint = receipt.checkpoint
+        if replay_after_withdrawal:
+            # Same order token retried after its previous attempt was rolled back or
+            # retracted. The idempotency ledger keeps the historical (withdrawn) log row,
+            # but the retry must be authoritative under the currently active strategy:
+            # persist the freshly evaluated step as a new live checkpoint so the response
+            # never surfaces the withdrawn checkpoint weights/recommendations.
+            effective_checkpoint = self._store.append_retry_checkpoint(
+                pinned_rev,
+                step.new_weights,
+                step.new_bias,
+                step.step_index,
+                f"retry:{commit_token}",
+            )
         return RankCommitResult(
-            commit_token, receipt.idempotent_replay, pinned_rev, prior_ckpt, receipt.checkpoint,
-            snap, gate_report, reduction, step, pre_ranked, post_ranked,
+            commit_token=commit_token,
+            idempotent_replay=receipt.idempotent_replay,
+            policy_revision=pinned_rev,
+            prior_checkpoint=prior_ckpt,
+            new_checkpoint=effective_checkpoint,
+            scale_snapshot=snap,
+            gate_report=gate_report,
+            reduction=reduction,
+            update_step=step,
+            pre_ranked=pre_ranked,
+            post_ranked=post_ranked,
+            commit_status=commit_status,
+            replay_after_withdrawal=replay_after_withdrawal,
         )
 
     def retract_storeroom_commit(self, commit_token: str) -> RankerCheckpoint:
